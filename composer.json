@@ -11,11 +11,15 @@
     "require": {
         "php": "^8.4",
         "ext-dom": "*",
-        "ext-libxml": "*"
+        "ext-libxml": "*",
+        "ext-mbstring": "*"
     },
     "require-dev": {
         "pestphp/pest": "^5.0",
         "worksome/coding-style": "^7.0"
+    },
+    "suggest": {
+        "ext-iconv": "Required to convert from character sets that mbstring does not support (e.g. windows-1250)."
     },
     "scripts": {
         "lint": "vendor/bin/ecs --fix --ansi",

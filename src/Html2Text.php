@@ -16,11 +16,16 @@ class Html2Text
 {
     public static function convert(string $html, Config $config = new Config()): string
     {
+        // Strip a UTF-8 byte order mark, so it is not treated as text before the first tag
+        if (str_starts_with($html, "\xEF\xBB\xBF")) {
+            $html = substr($html, 3);
+        }
+
         $isOfficeDocument = self::isOfficeDocument($html);
 
         if ($isOfficeDocument) {
-            // remove office namespace
-            $html = str_replace(['<o:p>', '</o:p>'], '', $html);
+            // remove office namespace paragraphs, including any with attributes
+            $html = (string) preg_replace('#</?o:p\b[^>]*>#i', '', $html);
         }
 
         $html = self::fixNewlines($html);
@@ -51,8 +56,7 @@ class Html2Text
     public static function nbspCodes(): array
     {
         return [
-            "\xc2\xa0",
-            "\u00a0",
+            "\u{00A0}", // no-break space
         ];
     }
 
@@ -60,8 +64,25 @@ class Html2Text
     public static function zwnjCodes(): array
     {
         return [
-            "\xe2\x80\x8c",
-            "\u200c",
+            "\u{200C}", // zero-width non-joiner
+        ];
+    }
+
+    /**
+     * Characters that browsers do not render, and which are commonly used to pad email preheaders.
+     *
+     * The zero-width joiner (U+200D) is deliberately not included, as it is part of emoji sequences.
+     *
+     * @return array<string>
+     */
+    public static function invisibleCodes(): array
+    {
+        return [
+            "\u{00AD}", // soft hyphen
+            "\u{034F}", // combining grapheme joiner
+            "\u{200B}", // zero-width space
+            "\u{2060}", // word joiner
+            "\u{FEFF}", // zero-width no-break space (byte order mark)
         ];
     }
 
@@ -99,6 +120,17 @@ class Html2Text
         return str_contains($html, 'urn:schemas-microsoft-com:office');
     }
 
+    private static function hasClass(DOMNode $node, string $class): bool
+    {
+        if (! $node instanceof DOMElement) {
+            return false;
+        }
+
+        $classes = preg_split('/\s+/', trim($node->getAttribute('class')), flags: PREG_SPLIT_NO_EMPTY) ?: [];
+
+        return in_array($class, $classes, true);
+    }
+
     public static function isWhitespace(string $text): bool
     {
         return strlen(trim(self::renderText($text), "\n\r\t ")) === 0;
@@ -110,7 +142,7 @@ class Html2Text
 
         $html = trim($html);
 
-        if (! $html) {
+        if ($html === '') {
             // DOMDocument doesn't support empty value and throws an error
             // Return empty document instead
             return new DOMDocument();
@@ -124,7 +156,8 @@ class Html2Text
             $html = '<body>' . $html . '</body>';
         }
 
-        $html = (string) preg_replace('/&(?![a-z]+?;)/mi', '&amp;', $html);
+        // Escape any ampersand that does not start a named, decimal or hexadecimal character reference
+        $html = (string) preg_replace('/&(?!(?:[a-z][a-z\d]*|#\d+|#x[\da-f]+);)/i', '&amp;', $html);
 
         $characterSet = match ($config->characterSet) {
             'auto' => mb_detect_encoding($html) ?: 'UTF-8',
@@ -139,7 +172,16 @@ class Html2Text
 
         $header = sprintf('<?xml version="%s" encoding="UTF-8">', $document->xmlVersion ?? '1.0');
 
-        $load_result = $document->loadHTML($header . $html);
+        // libxml reports HTML5 elements (e.g. `<section>`) and recoverable markup errors as warnings, which
+        // frameworks such as Laravel convert into exceptions, so they are collected internally and discarded.
+        $useInternalErrors = libxml_use_internal_errors(true);
+
+        try {
+            $load_result = $document->loadHTML($header . $html);
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($useInternalErrors);
+        }
 
         if (! $load_result) {
             throw new Html2TextException('Could not load HTML - badly formed?', $html);
@@ -190,7 +232,7 @@ class Html2Text
     {
         $text = str_replace(self::nbspCodes(), ' ', $text);
 
-        return str_replace(self::zwnjCodes(), '', $text);
+        return str_replace([...self::zwnjCodes(), ...self::invisibleCodes()], '', $text);
     }
 
     public static function nextChildName(DOMNode $node): string|null
@@ -305,7 +347,7 @@ class Html2Text
                 // To fix this, for any p element with a className of `MsoNormal` (the standard
                 // classname in any Microsoft export or outlook for a paragraph that behaves
                 // like a line return) we skip the first line returns and set the name to br.
-                if ($isOfficeDocument && $node->getAttribute('class') == 'MsoNormal') {
+                if ($isOfficeDocument && self::hasClass($node, 'MsoNormal')) {
                     $output = '';
                     $name = 'br';
 
