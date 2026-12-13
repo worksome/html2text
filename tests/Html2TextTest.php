@@ -75,21 +75,34 @@ it('parses with a character set declared in a `meta` tag', function (string $met
     'http-equiv' => '<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">',
 ]);
 
-it('updates the character set declared in `meta` tags when converting to UTF-8', function () {
-    $convert = new ReflectionMethod(Html2Text::class, 'convertToUtf8');
+it('parses with a character set declared in a `meta` tag when the character set is detected', function () {
+    $output = Html2Text::convert("<meta charset=\"windows-1250\"><p>Za\x9e\xf9</p>");
 
-    $output = $convert->invoke(
-        null,
-        "<meta charset='windows-1252'><meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\"><p>caf\xe9</p>",
-        'windows-1252',
-    );
+    expect($output)->toBe('Zažů');
+});
 
-    expect($output)->toBe(
-        "<meta charset='UTF-8'><meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\"><p>café</p>",
-    );
+it('parses valid UTF-8 as UTF-8 even if a `meta` tag declares another character set', function () {
+    $output = Html2Text::convert('<meta charset="iso-8859-1"><p>café</p>');
+
+    expect($output)->toBe('café');
+});
+
+it('parses invalid UTF-8 without a declared character set as windows-1252', function () {
+    expect(Html2Text::convert("<p>caf\xe9</p>"))->toBe('café');
+});
+
+it('parses with a character set that the HTML5 parser does not support', function () {
+    $output = Html2Text::convert("<p>caf\x82</p>", new Config(characterSet: 'CP850'));
+
+    expect($output)->toBe('café');
+});
+
+it('ignores the contents of `template` elements', function () {
+    expect(Html2Text::convert('<p>Visible</p><template><p>Hidden</p></template>'))->toBe('Visible');
 });
 
 it('parses with a character set that mbstring does not support', function () {
+    // windows-1250 is supported by the HTML5 parser, so this no longer needs iconv
     $output = Html2Text::convert("<p>Za\x9e\xf9</p>", new Config(characterSet: 'windows-1250'));
 
     expect($output)->toBe('Zažů');

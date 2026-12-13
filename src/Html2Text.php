@@ -4,15 +4,15 @@ declare(strict_types=1);
 
 namespace Worksome\Html2Text;
 
-use DOMDocument;
-use DOMDocumentType;
-use DOMElement;
-use DOMNode;
-use DOMProcessingInstruction;
-use DOMText;
+use Dom\DocumentType;
+use Dom\Element;
+use Dom\HTMLDocument;
+use Dom\Node;
+use Dom\ProcessingInstruction;
+use Dom\Text;
 use ValueError;
 
-class Html2Text
+final class Html2Text
 {
     public static function convert(string $html, Config $config = new Config()): string
     {
@@ -43,7 +43,7 @@ class Html2Text
      * then \r becomes \n. This means that all newlines (Unix, Windows, Mac)
      * all become \ns.
      */
-    public static function fixNewlines(string $text): string
+    private static function fixNewlines(string $text): string
     {
         // Replace \r\n to \n
         $text = str_replace("\r\n", "\n", $text);
@@ -53,7 +53,7 @@ class Html2Text
     }
 
     /** @return array<string> */
-    public static function nbspCodes(): array
+    private static function nbspCodes(): array
     {
         return [
             "\u{00A0}", // no-break space
@@ -61,7 +61,7 @@ class Html2Text
     }
 
     /** @return array<string> */
-    public static function zwnjCodes(): array
+    private static function zwnjCodes(): array
     {
         return [
             "\u{200C}", // zero-width non-joiner
@@ -75,7 +75,7 @@ class Html2Text
      *
      * @return array<string>
      */
-    public static function invisibleCodes(): array
+    private static function invisibleCodes(): array
     {
         return [
             "\u{00AD}", // soft hyphen
@@ -115,93 +115,94 @@ class Html2Text
         return (string) preg_replace("/\n\n\n*/im", "\n\n", $text);
     }
 
-    public static function isOfficeDocument(string $html): bool
+    private static function isOfficeDocument(string $html): bool
     {
         return str_contains($html, 'urn:schemas-microsoft-com:office');
     }
 
-    private static function hasClass(DOMNode $node, string $class): bool
+    private static function hasClass(Node $node, string $class): bool
     {
-        if (! $node instanceof DOMElement) {
-            return false;
-        }
-
-        $classes = preg_split('/\s+/', trim($node->getAttribute('class')), flags: PREG_SPLIT_NO_EMPTY) ?: [];
+        $classes = preg_split('/\s+/', trim(self::attribute($node, 'class')), flags: PREG_SPLIT_NO_EMPTY) ?: [];
 
         return in_array($class, $classes, true);
     }
 
-    public static function isWhitespace(string $text): bool
+    /** Get an attribute's value, or an empty string if the node is not an element or does not have the attribute. */
+    private static function attribute(Node $node, string $name): string
+    {
+        return $node instanceof Element ? ($node->getAttribute($name) ?? '') : '';
+    }
+
+    /** Get a node's lowercase name, e.g. `div` for elements (whose `nodeName` is uppercase) or `#text`. */
+    private static function nodeName(Node $node): string
+    {
+        return strtolower($node instanceof Element ? $node->localName : $node->nodeName);
+    }
+
+    private static function isWhitespace(string $text): bool
     {
         return strlen(trim(self::renderText($text), "\n\r\t ")) === 0;
     }
 
-    private static function getDocument(string $html, Config $config): DOMDocument
+    /** @throws Html2TextException */
+    private static function getDocument(string $html, Config $config): HTMLDocument
     {
-        $document = new DOMDocument();
-
-        $html = trim($html);
-
-        if ($html === '') {
-            // DOMDocument doesn't support empty value and throws an error
-            // Return empty document instead
-            return new DOMDocument();
+        if (trim($html) === '') {
+            return HTMLDocument::createEmpty();
         }
-
-        if ($html[0] !== '<') {
-            // If HTML does not begin with a tag, we put a body tag around it.
-            // If we do not do this, PHP will insert a paragraph tag around
-            // the first block of text for some reason which can mess up
-            // the newlines. See pre.html test for an example.
-            $html = '<body>' . $html . '</body>';
-        }
-
-        // Escape any ampersand that does not start a named, decimal or hexadecimal character reference
-        $html = (string) preg_replace('/&(?!(?:[a-z][a-z\d]*|#\d+|#x[\da-f]+);)/i', '&amp;', $html);
 
         $characterSet = match ($config->characterSet) {
-            'auto' => mb_detect_encoding($html) ?: 'UTF-8',
+            'auto' => self::detectCharacterSet($html),
             default => $config->characterSet,
         };
 
-        // libxml 2.14+ ignores the encoding in the XML declaration, so the HTML is converted to UTF-8 first.
-        // ASCII is a subset of UTF-8, so it is not converted (non-strict detection can report UTF-8 as ASCII).
-        if (! in_array(strtoupper($characterSet), ['UTF-8', 'ASCII'], true)) {
-            $html = self::convertToUtf8($html, $characterSet);
-        }
-
-        $header = sprintf('<?xml version="%s" encoding="UTF-8">', $document->xmlVersion ?? '1.0');
-
-        // libxml reports HTML5 elements (e.g. `<section>`) and recoverable markup errors as warnings, which
-        // frameworks such as Laravel convert into exceptions, so they are collected internally and discarded.
-        $useInternalErrors = libxml_use_internal_errors(true);
-
+        // The HTML5 parser reports parse errors as warnings, which frameworks such as Laravel convert into
+        // exceptions, so they are suppressed with `LIBXML_NOERROR`.
         try {
-            $load_result = $document->loadHTML($header . $html);
-        } finally {
-            libxml_clear_errors();
-            libxml_use_internal_errors($useInternalErrors);
+            return HTMLDocument::createFromString($html, LIBXML_NOERROR, $characterSet);
+        } catch (ValueError $exception) {
+            if ($characterSet === null) {
+                throw $exception;
+            }
+
+            // The parser only supports the character sets in the WHATWG Encoding Standard, so any other
+            // character set is converted to UTF-8 with mbstring or iconv first.
         }
 
-        if (! $load_result) {
-            throw new Html2TextException('Could not load HTML - badly formed?', $html);
-        }
-
-        return $document;
+        return HTMLDocument::createFromString(self::convertToUtf8($html, $characterSet), LIBXML_NOERROR, 'UTF-8');
     }
 
     /**
-     * Convert HTML to UTF-8, and update any character set declared in `<meta>` tags to match, as older libxml
-     * versions would otherwise decode the converted HTML using the declared character set.
+     * Choose the character set to parse the HTML with, or `null` to let the parser use a byte order mark or a
+     * character set declared in a `<meta>` tag (falling back to UTF-8).
      *
-     * @throws Html2TextException
+     * Valid UTF-8 is always parsed as UTF-8, even if a `<meta>` tag declares another character set, as emails are
+     * often re-encoded without their declarations being updated. Invalid UTF-8 with no byte order mark or
+     * declaration falls back to windows-1252, which browsers use for Latin-1 content.
      */
+    private static function detectCharacterSet(string $html): string|null
+    {
+        if (mb_check_encoding($html, 'UTF-8')) {
+            return 'UTF-8';
+        }
+
+        $hasUtf16ByteOrderMark = str_starts_with($html, "\xFE\xFF") || str_starts_with($html, "\xFF\xFE");
+        $hasDeclaredCharacterSet = preg_match('/<meta\b[^>]*charset/i', substr($html, 0, 1024)) === 1;
+
+        if ($hasUtf16ByteOrderMark || $hasDeclaredCharacterSet) {
+            return null;
+        }
+
+        return 'windows-1252';
+    }
+
+    /** @throws Html2TextException */
     private static function convertToUtf8(string $html, string $characterSet): string
     {
         try {
             $converted = mb_convert_encoding($html, 'UTF-8', $characterSet);
         } catch (ValueError) {
-            // mbstring does not support every character set (e.g. windows-1250), so iconv is used as a fallback.
+            // mbstring does not support every character set, so iconv is used as a fallback.
             $converted = function_exists('iconv') ? @iconv($characterSet, 'UTF-8', $html) : false;
         }
 
@@ -209,15 +210,7 @@ class Html2Text
             throw new Html2TextException("Could not convert HTML from the [{$characterSet}] character set.", $html);
         }
 
-        return (string) preg_replace_callback(
-            '/<meta\b[^>]*>/i',
-            fn (array $matches): string => (string) preg_replace(
-                '/(charset\s*=\s*["\']?)[^"\'\s;\/>]+/i',
-                '$1UTF-8',
-                $matches[0],
-            ),
-            $converted,
-        );
+        return $converted;
     }
 
     /**
@@ -235,18 +228,18 @@ class Html2Text
         return str_replace([...self::zwnjCodes(), ...self::invisibleCodes()], '', $text);
     }
 
-    public static function nextChildName(DOMNode $node): string|null
+    private static function nextChildName(Node $node): string|null
     {
         // get the next child
         $nextNode = $node->nextSibling;
         while ($nextNode != null) {
-            if ($nextNode instanceof DOMText) {
+            if ($nextNode instanceof Text) {
                 if (! self::isWhitespace($nextNode->wholeText)) {
                     break;
                 }
             }
 
-            if ($nextNode instanceof DOMElement) {
+            if ($nextNode instanceof Element) {
                 break;
             }
 
@@ -254,21 +247,21 @@ class Html2Text
         }
 
         $nextName = null;
-        if ($nextNode instanceof DOMElement || $nextNode instanceof DOMText) {
-            $nextName = strtolower($nextNode->nodeName);
+        if ($nextNode instanceof Element || $nextNode instanceof Text) {
+            $nextName = self::nodeName($nextNode);
         }
 
         return $nextName;
     }
 
     private static function iterateOverNode(
-        DOMNode $node,
+        Node $node,
         string|null $prevName,
         bool $inPre,
         bool $isOfficeDocument,
         Config $config,
     ): string {
-        if ($node instanceof DOMText) {
+        if ($node instanceof Text) {
             // Replace whitespace characters with a space (equivalent to \s)
             if ($inPre) {
                 $text = "\n" . trim(self::renderText($node->wholeText), "\n\r\t ") . "\n";
@@ -290,15 +283,15 @@ class Html2Text
             }
         }
 
-        if ($node instanceof DOMDocumentType || $node instanceof DOMProcessingInstruction) {
+        if ($node instanceof DocumentType || $node instanceof ProcessingInstruction) {
             return '';
         }
 
-        if ($node->attributes?->getNamedItem('data-hidden-plaintext') !== null) {
+        if ($node instanceof Element && $node->hasAttribute('data-hidden-plaintext')) {
             return '';
         }
 
-        $name = strtolower($node->nodeName);
+        $name = self::nodeName($node);
         $nextName = self::nextChildName($node);
 
         // start whitespace
@@ -386,8 +379,8 @@ class Html2Text
                 break;
         }
 
-        if (isset($node->childNodes)) {
-            $n = $node->childNodes->item(0);
+        if ($node->hasChildNodes()) {
+            $n = $node->firstChild;
             $previousSiblingNames = [];
             $previousSiblingName = null;
 
@@ -404,19 +397,19 @@ class Html2Text
                 );
 
                 // Pass current node name to next child, as previousSibling does not appear to get populated
-                if ($n instanceof DOMDocumentType
-                    || $n instanceof DOMProcessingInstruction
-                    || ($n instanceof DOMText && self::isWhitespace($text))) {
+                if ($n instanceof DocumentType
+                    || $n instanceof ProcessingInstruction
+                    || ($n instanceof Text && self::isWhitespace($text))) {
                     // Keep current previousSiblingName, these are invisible
                     $trailing_whitespace++;
                 } else {
-                    $previousSiblingName = strtolower($n->nodeName);
+                    $previousSiblingName = self::nodeName($n);
                     $previousSiblingNames[] = $previousSiblingName;
                     $trailing_whitespace = 0;
                 }
 
                 $node->removeChild($n);
-                $n = $node->childNodes->item(0);
+                $n = $node->firstChild;
 
                 $parts[] = $text;
             }
@@ -464,7 +457,7 @@ class Html2Text
 
             case 'a':
                 // links are returned in [text](link) format
-                $href = $node->getAttribute('href');
+                $href = self::attribute($node, 'href');
 
                 $output = trim($output);
 
@@ -473,19 +466,19 @@ class Html2Text
                     $output = substr($output, 1, strlen($output) - 2);
 
                     // for linking images, the title of the <a> overrides the title of the <img>
-                    if ($node->getAttribute('title')) {
-                        $output = $node->getAttribute('title');
+                    if (self::attribute($node, 'title') !== '') {
+                        $output = self::attribute($node, 'title');
                     }
                 }
 
                 // if there is no link text, but a title attr
-                if (! $output && $node->getAttribute('title')) {
-                    $output = $node->getAttribute('title');
+                if ($output === '' && self::attribute($node, 'title') !== '') {
+                    $output = self::attribute($node, 'title');
                 }
 
-                if ($href == null) {
+                if ($href === '') {
                     // it doesn't link anywhere
-                    if ($node->getAttribute('name') != null) {
+                    if (self::attribute($node, 'name') !== '') {
                         $output = $config->dropLinks ? "$output" : "[$output]";
                     }
                 } else {
@@ -524,10 +517,10 @@ class Html2Text
                 break;
 
             case 'img':
-                if ($node->getAttribute('title')) {
-                    $output = '[' . $node->getAttribute('title') . ']';
-                } elseif ($node->getAttribute('alt')) {
-                    $output = '[' . $node->getAttribute('alt') . ']';
+                if (self::attribute($node, 'title') !== '') {
+                    $output = '[' . self::attribute($node, 'title') . ']';
+                } elseif (self::attribute($node, 'alt') !== '') {
+                    $output = '[' . self::attribute($node, 'alt') . ']';
                 } else {
                     $output = '';
                 }
