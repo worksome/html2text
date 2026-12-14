@@ -91,6 +91,14 @@ it('parses invalid UTF-8 without a declared character set as windows-1252', func
     expect(Html2Text::convert("<p>caf\xe9</p>"))->toBe('café');
 });
 
+it('parses invalid UTF-8 as windows-1252 when a `meta` tag does not declare a character set', function (string $meta) {
+    expect(Html2Text::convert("{$meta}<p>caf\xe9</p>"))->toBe('café');
+})->with([
+    'name attribute' => '<meta name="charset">',
+    'content without http-equiv' => '<meta name="description" content="text/html; charset=utf-8">',
+    'comment' => '<!-- <meta charset="utf-8"> -->',
+]);
+
 it('parses with a character set that the HTML5 parser does not support', function () {
     $output = Html2Text::convert("<p>caf\x82</p>", new Config(characterSet: 'CP850'));
 
@@ -99,6 +107,10 @@ it('parses with a character set that the HTML5 parser does not support', functio
 
 it('ignores the contents of `template` elements', function () {
     expect(Html2Text::convert('<p>Visible</p><template><p>Hidden</p></template>'))->toBe('Visible');
+});
+
+it('keeps the newline after a block element that is followed by a `template` element', function () {
+    expect(Html2Text::convert('<div>One</div><template><p>Hidden</p></template>Two'))->toBe("One\nTwo");
 });
 
 it('parses with a character set that mbstring does not support', function () {

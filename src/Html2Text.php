@@ -187,13 +187,48 @@ final class Html2Text
         }
 
         $hasUtf16ByteOrderMark = str_starts_with($html, "\xFE\xFF") || str_starts_with($html, "\xFF\xFE");
-        $hasDeclaredCharacterSet = preg_match('/<meta\b[^>]*charset/i', substr($html, 0, 1024)) === 1;
 
-        if ($hasUtf16ByteOrderMark || $hasDeclaredCharacterSet) {
+        if ($hasUtf16ByteOrderMark || self::hasDeclaredCharacterSet($html)) {
             return null;
         }
 
         return 'windows-1252';
+    }
+
+    /**
+     * Whether a `<meta>` tag in the first 1024 bytes (outside comments) declares a character set, with either a
+     * `charset` attribute or an `http-equiv` attribute and a `content` attribute that contains `charset=`.
+     */
+    private static function hasDeclaredCharacterSet(string $html): bool
+    {
+        $html = (string) preg_replace('/<!--.*?(?:-->|$)/s', '', substr($html, 0, 1024));
+
+        preg_match_all('/<meta\b([^>]*)>?/i', $html, $tags);
+
+        foreach ($tags[1] as $tag) {
+            preg_match_all(
+                '/([^\s"\'=\/>]+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]*)))?/',
+                $tag,
+                $matches,
+                PREG_SET_ORDER|PREG_UNMATCHED_AS_NULL,
+            );
+
+            $attributes = [];
+            foreach ($matches as $match) {
+                $attributes[strtolower($match[1])] ??= $match[2] ?? $match[3] ?? $match[4] ?? '';
+            }
+
+            if (isset($attributes['charset'])) {
+                return true;
+            }
+
+            if (isset($attributes['http-equiv'], $attributes['content'])
+                && preg_match('/charset\s*=/i', $attributes['content']) === 1) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @throws Html2TextException */
@@ -399,8 +434,9 @@ final class Html2Text
                 // Pass current node name to next child, as previousSibling does not appear to get populated
                 if ($n instanceof DocumentType
                     || $n instanceof ProcessingInstruction
+                    || ($n instanceof Element && self::nodeName($n) === 'template')
                     || ($n instanceof Text && self::isWhitespace($text))) {
-                    // Keep current previousSiblingName, these are invisible
+                    // Keep current previousSiblingName, these are invisible (`template` contents are not rendered)
                     $trailing_whitespace++;
                 } else {
                     $previousSiblingName = self::nodeName($n);
